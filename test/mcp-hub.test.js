@@ -27,6 +27,26 @@ function fakeRevvy({ sse = false } = {}) {
         { name: 'get_workspace_overview', description: 'Visão geral', inputSchema: { type: 'object', properties: {} } },
       ] } });
     }
+    if (body.method === 'tools/call' && body.params.name === 'list_conversations') {
+      const a = body.params.arguments;
+      const todas = a.status === 'closed' ? [{ id: 'cv3', contact_id: 'ct3', contact_name: 'C', contact_phone: '553', last_message_at: '2026-11-05 10:00:00-03' }] : [
+        { id: 'cv1', contact_id: 'ct1', contact_name: 'A', contact_phone: '551', last_message_at: '2026-12-01 18:00:00-03' },
+        { id: 'cv2', contact_id: 'ct2', contact_name: 'B', contact_phone: '552', last_message_at: '2026-11-20 09:00:00-03' },
+        { id: 'cv4', contact_id: 'ct4', contact_name: 'D', contact_phone: '554', last_message_at: '2026-10-20 09:00:00-03' },
+      ];
+      return reply({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify({ conversations: todas.slice(a.offset || 0, (a.offset || 0) + a.limit) }) }] } });
+    }
+    if (body.params?.name === 'get_conversation_messages') {
+      const a = body.params.arguments;
+      const msgs = {
+        cv1: a.before ? [{ at: '2026-11-03 10:00:00-03', from_me: true, text: 'Segue: https://unidade.espacoicelaser.com/contrato/assinar/XYZ' }]
+          : [{ at: '2026-12-01 18:00:00-03', from_me: false, text: 'oi' }],
+        cv2: [{ at: '2026-11-20 09:00:00-03', from_me: false, text: 'meu contrato/assinar deu erro' }],
+        cv3: [{ at: '2026-11-05 10:00:00-03', from_me: true, text: 'ESTOU ENVIANDO O CONTRATO' }],
+      }[a.conversation_id] || [];
+      const page = { messages: msgs, has_more: a.conversation_id === 'cv1' && !a.before, next_before: '2026-12-01 18:00:00-03', next_before_id: 'x' };
+      return reply({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify(page) }] } });
+    }
     if (body.method === 'tools/call') {
       return reply({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: `${body.params.name} ${JSON.stringify(body.params.arguments)} via ${auth}` }] } });
     }
@@ -78,7 +98,7 @@ for (const sse of [false, true]) {
 
       const list = await rpc('tools/list', {});
       const names = list.body.result.tools.map((t) => t.name);
-      assert.deepEqual(names, ['listar_empresas', 'api_revvy', 'list_deals', 'get_workspace_overview']);
+      assert.deepEqual(names, ['listar_empresas', 'api_revvy', 'buscar_mensagens', 'list_deals', 'get_workspace_overview']);
       const deals = list.body.result.tools.find((t) => t.name === 'list_deals');
       assert.deepEqual(deals.inputSchema.properties.empresa.enum, ['fortaleza', 'teresina']);
       assert.deepEqual(deals.inputSchema.required, ['empresa']);
@@ -119,7 +139,7 @@ test('chave recusada pelo Revvy: segue com as ferramentas próprias', async () =
   const { server, rpc } = await start({ REVVY_KEY_RUIM: 'ruim' }, fakeRevvy());
   try {
     const list = await rpc('tools/list', {});
-    assert.deepEqual(list.body.result.tools.map((t) => t.name), ['listar_empresas', 'api_revvy']);
+    assert.deepEqual(list.body.result.tools.map((t) => t.name), ['listar_empresas', 'api_revvy', 'buscar_mensagens']);
   } finally { server.close(); }
 });
 
@@ -132,5 +152,25 @@ test('notificação devolve 202 e chave no link quando REVVY_MCP_CHAVE=query:api
     await rpc('tools/list', {});
     assert.match(revvy.calls[0].url, /api_key=k-for/);
     assert.equal(revvy.calls[0].auth, '');
+  } finally { server.close(); }
+});
+
+test('buscar_mensagens procura nas conversas do período, só mensagens da equipe', async () => {
+  const { server, rpc } = await start({ REVVY_KEY_TERESINA: 'k-ter' }, fakeRevvy());
+  try {
+    const args = { empresa: 'teresina', texto: 'contrato/assinar|estou enviando o contrato', desde: '2026-11-01' };
+    let r;
+    for (let i = 0; i < 50; i++) {
+      r = JSON.parse((await rpc('tools/call', { name: 'buscar_mensagens', arguments: args })).body.result.content[0].text);
+      if (r.status !== 'rodando') break;
+      await new Promise((res) => setTimeout(res, 20));
+    }
+    assert.equal(r.status, 'concluida');
+    assert.equal(r.conversas_no_periodo, 3);
+    assert.deepEqual(r.encontradas.map((x) => x.contato_id).sort(), ['ct1', 'ct3']);
+    const atalho = await rpc('tools/call', { name: 'api_revvy', arguments: { empresa: 'teresina', caminho: '/hub/buscar_mensagens', corpo: args } });
+    assert.equal(JSON.parse(atalho.body.result.content[0].text).encontradas.length, 2);
+    const bad = await rpc('tools/call', { name: 'buscar_mensagens', arguments: { ...args, desde: '01/11' } });
+    assert.equal(bad.body.result.isError, true);
   } finally { server.close(); }
 });

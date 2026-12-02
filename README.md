@@ -194,4 +194,5 @@ REVVY_KEY_CAMILA=<chave de API>
 - **Link no claude.ai:** `https://<domínio do serviço>/mcp/<MCP_TOKEN>` (conector personalizado, sem login).
 - As ferramentas do MCP do Revvy são repassadas com o campo extra `empresa`. Também existem `listar_empresas` e `api_revvy` (API REST `/api/v1`, escrita só com `confirmar=true`).
 - `REVVY_MCP_URL` (padrão `<REVVY_BASE_URL>/mcp`) e `REVVY_MCP_CHAVE` (`bearer`, padrão, ou `query:<parâmetro>` se o Revvy pedir a chave no link) ajustam como o conector fala com o MCP do Revvy.
+- `buscar_mensagens` procura um texto em todas as conversas de uma empresa desde uma data (roda em segundo plano no servidor; chame de novo até `status` = `concluida`). Também responde por `api_revvy` com `caminho=/hub/buscar_mensagens` e os argumentos em `corpo`.
 - `GET /health` mostra as empresas configuradas.

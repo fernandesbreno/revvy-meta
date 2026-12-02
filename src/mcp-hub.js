@@ -4,7 +4,7 @@
  * O Claude conecta em POST /mcp/<MCP_TOKEN>. Cada empresa entra só com uma variável de ambiente
  * REVVY_KEY_<NOME>=<chave de API da empresa>. As ferramentas do MCP do Revvy são repassadas com um
  * campo extra "empresa", e a chamada vai para o Revvy com a chave daquela empresa.
- * Também há ferramentas próprias: listar_empresas e api_revvy (API REST /api/v1, que usa a mesma chave).
+ * Também há ferramentas próprias: listar_empresas, api_revvy (API REST /api/v1, que usa a mesma chave) e buscar_mensagens (procura um texto em todas as conversas).
  */
 import http from 'node:http';
 import crypto from 'node:crypto';
@@ -130,6 +130,15 @@ function comEmpresa(tool, nomes) {
   return { ...tool, inputSchema: schema };
 }
 
+const normalizar = (t) => String(t ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+
+/** "2026-12-01 18:38:21-03" → ms; datas inválidas viram 0. */
+export function dataRevvy(t) {
+  const m = String(t || '').match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.\d+)?([+-]\d{2})(?::?(\d{2}))?$/);
+  const ms = m ? Date.parse(`${m[1]}T${m[2]}${m[3]}:${m[4] || '00'}`) : Date.parse(t);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 export class Hub {
   constructor(cfg, { fetchImpl = fetch, logger = console } = {}) {
     this.cfg = cfg;
@@ -180,6 +189,21 @@ export class Hub {
           required: ['empresa', 'caminho'],
         },
       },
+      {
+        name: 'buscar_mensagens',
+        description: 'Procura um texto nas mensagens de TODAS as conversas de uma empresa a partir de uma data (roda no servidor, em segundo plano). '
+          + 'A primeira chamada inicia a busca e devolve o andamento; chame de novo com os mesmos argumentos até "status" ser "concluida" para ver as conversas encontradas.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            empresa: { type: 'string', enum: nomes, description: EMPRESA_DESC },
+            texto: { type: 'string', description: 'Trecho a procurar (maiúsculas e acentos não importam). Várias alternativas separadas por |' },
+            desde: { type: 'string', description: 'Data inicial, YYYY-MM-DD (fuso de Brasília)' },
+            so_equipe: { type: 'boolean', description: 'Só mensagens enviadas pela empresa/atendente (padrão true)' },
+          },
+          required: ['empresa', 'texto', 'desde'],
+        },
+      },
     ];
   }
 
@@ -217,6 +241,8 @@ export class Hub {
     const e = this.empresa(args.empresa);
     const metodo = String(args.metodo || 'GET').toUpperCase();
     const caminho = String(args.caminho || '');
+    // Atalho para clientes que ainda não viram a ferramenta buscar_mensagens na lista
+    if (caminho === '/hub/buscar_mensagens') return JSON.stringify(this.buscarMensagens({ ...(args.corpo || {}), empresa: args.empresa }), null, 2);
     if (!caminho.startsWith('/api/')) throw new Error('caminho precisa começar com /api/ (ex.: /api/v1/deals)');
     if (metodo !== 'GET' && args.confirmar !== true) throw new Error(`${metodo} muda dados no Revvy: confirme com o usuário e chame de novo com confirmar=true`);
     const headers = { Authorization: `Bearer ${e.chave}`, Accept: 'application/json' };
@@ -231,6 +257,73 @@ export class Hub {
     return `HTTP ${res.status} (empresa ${e.nome})\n${text.slice(0, 60_000)}`;
   }
 
+  /** Chama uma ferramenta do MCP do Revvy e devolve o JSON do texto da resposta. */
+  async ferramentaJson(e, name, args) {
+    const r = await this.cliente(e).chamar('tools/call', { name, arguments: args });
+    const t = (r?.content || []).map((c) => c.text || '').join('');
+    if (r?.isError) throw new Error(`${name}: ${t.slice(0, 300)}`);
+    try { return JSON.parse(t); } catch { throw new Error(`${name}: resposta não é JSON: ${t.slice(0, 200)}`); }
+  }
+
+  buscarMensagens(args) {
+    const e = this.empresa(args.empresa);
+    const termos = String(args.texto || '').split('|').map(normalizar).filter(Boolean);
+    if (!termos.length) throw new Error('informe "texto"');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(args.desde || ''))) throw new Error('"desde" precisa ser YYYY-MM-DD');
+    const soEquipe = args.so_equipe !== false;
+    const chave = JSON.stringify([e.nome, termos, args.desde, soEquipe]);
+    this.buscas ||= new Map();
+    for (const [k, b] of this.buscas) if (b.fim && Date.now() - b.fim > 6 * 3600_000) this.buscas.delete(k);
+    let b = this.buscas.get(chave);
+    if (!b) {
+      b = { status: 'rodando', empresa: e.nome, texto: termos, desde: args.desde, conversas_lidas: 0, conversas_no_periodo: 0, encontradas: [], erros: [], inicio: Date.now() };
+      this.buscas.set(chave, b);
+      this.rodarBusca(e, b, termos, Date.parse(`${args.desde}T00:00:00-03:00`), soEquipe)
+        .catch((err) => { b.status = 'erro'; b.erros.push(err.message); })
+        .finally(() => { b.fim = Date.now(); if (b.status === 'rodando') b.status = 'concluida'; });
+    }
+    const { inicio, fim, ...resto } = b;
+    return { ...resto, segundos: Math.round(((fim || Date.now()) - inicio) / 1000), erros: b.erros.slice(0, 10) };
+  }
+
+  async rodarBusca(e, b, termos, desdeMs, soEquipe) {
+    // 1) conversas com mensagem no período (a lista vem da mais recente para a mais antiga)
+    const conversas = new Map();
+    for (const status of [undefined, 'closed']) {
+      for (let offset = 0; offset < 20000; offset += 50) {
+        const r = await this.ferramentaJson(e, 'list_conversations', { limit: 50, offset, ...(status ? { status } : {}) });
+        const lista = r.conversations || [];
+        for (const c of lista) if (dataRevvy(c.last_message_at) >= desdeMs && !conversas.has(c.id)) conversas.set(c.id, c);
+        if (lista.length < 50 || lista.every((c) => dataRevvy(c.last_message_at) < desdeMs)) break;
+      }
+    }
+    b.conversas_no_periodo = conversas.size;
+    // 2) mensagens de cada conversa, até a data inicial
+    const fila = [...conversas.values()];
+    const trabalhar = async () => {
+      for (let c = fila.shift(); c; c = fila.shift()) {
+        try {
+          let before; let beforeId;
+          for (let pagina = 0; pagina < 30; pagina++) {
+            const r = await this.ferramentaJson(e, 'get_conversation_messages', { conversation_id: c.id, limit: 100, ...(before ? { before, before_id: beforeId } : {}) });
+            const msgs = r.messages || [];
+            const achou = msgs.find((m) => dataRevvy(m.at) >= desdeMs && (!soEquipe || m.from_me === true) && termos.some((t) => normalizar(m.text).includes(t)));
+            if (achou) {
+              b.encontradas.push({ conversa: c.id, contato_id: c.contact_id, nome: c.contact_name, telefone: c.contact_phone, em: achou.at, trecho: String(achou.text || '').slice(0, 160) });
+              break;
+            }
+            if (!r.has_more || !msgs.length || msgs.some((m) => dataRevvy(m.at) < desdeMs)) break;
+            before = r.next_before; beforeId = r.next_before_id;
+          }
+        } catch (err) {
+          if (b.erros.length < 50) b.erros.push(`conversa ${c.id}: ${err.message}`);
+        }
+        b.conversas_lidas += 1;
+      }
+    };
+    await Promise.all(Array.from({ length: 4 }, trabalhar));
+  }
+
   async chamarFerramenta(name, args = {}) {
     const texto = (t, isError = false) => ({ content: [{ type: 'text', text: t }], ...(isError ? { isError: true } : {}) });
     try {
@@ -238,6 +331,7 @@ export class Hub {
         return texto(JSON.stringify({ empresas: this.nomes(), como_usar: 'passe o nome em "empresa" em qualquer outra ferramenta' }, null, 2));
       }
       if (name === 'api_revvy') return texto(await this.apiRevvy(args));
+      if (name === 'buscar_mensagens') return texto(JSON.stringify(this.buscarMensagens(args), null, 2));
       const { empresa, ...resto } = args || {};
       const e = this.empresa(empresa);
       const r = await this.cliente(e).chamar('tools/call', { name, arguments: resto });
